@@ -1,0 +1,13 @@
+{
+  "ttlSeconds": 14400,
+  "renewOnUse": false,
+  "batteryFloorPercent": 20,
+  "keepDisplayOn": false,
+  "activitySources": [
+    "tailscale"
+  ],
+  "tailscaleBin": "/usr/local/bin/tailscale",
+  "forceDisplayOff": true,
+  "activityMinBytes": 2000000,
+  "forceSleepOnDestroy": true
+}

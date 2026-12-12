@@ -1,0 +1,31 @@
+# 把 plugins/dsh-away-widget 发布成 GitHub Package（npm 格式），
+# 这样仓库右侧的 Packages 区不再是空的，别人也能 npm i @ree-29lab/dsh-away-widget。
+#
+# 为什么用 Actions 里的 GITHUB_TOKEN 而不是本地推：它自带 packages:write 权限，
+# 不需要任何人再授权一次 PAT。发版时打个 tag 就自动跑。
+name: publish-plugin
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@ree-29lab'
+      - name: Publish @ree-29lab/dsh-away-widget
+        working-directory: plugins/dsh-away-widget
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

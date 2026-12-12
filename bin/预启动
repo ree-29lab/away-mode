@@ -1,0 +1,1137 @@
+#!/bin/bash
+# 预启动（away）—— 出门前上膛一个限时窗口：
+#   窗口内：合盖不睡 + Tailscale 修通 + 随时可用
+#   窗口内没用过（或停用满窗口时长）→ 自动销毁，回到正常睡眠
+#
+# 用法：
+#   预启动            上膛，用 config.json 的默认时长（4h）
+#   预启动 3h         上膛，窗口 3 小时（30m / 4h / 1d 都行）
+#   预启动 screen     立刻熄屏并锁上（机器继续跑）
+#   预启动 sleep      立刻让整机去睡（音频等在按住时可能失败）
+#   预启动 off        立刻销毁
+#   预启动 renew      把到期时间顺延到「现在 + 窗口时长」
+#   预启动 status     看现在什么状态
+#   预启动 ts         确保 Tailscale 在线（关着就拉起来）
+#   预启动 check      只体检，不动任何东西
+#   预启动 guard      root 守护每 60 秒跳一次（不要手敲）
+#
+# 三条设计底线：
+#   1. 上膛要 sudo（pmset disablesleep 必须 root）；销毁不要密码 —— 所以人在外面也能替你关。
+#   2. 守护只负责「收工」，绝不负责「开工」，防止一个 root 进程自己把睡眠永久关掉。
+#   3. 只撤销自己设过的开关（.away/we-set-sleep 记号），不碰你手动改的任何设置。
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE_DIR="$HERE/.away"
+ARMED="$STATE_DIR/armed.json"
+SLEEP_MARK="$STATE_DIR/we-set-sleep"
+CAFFE_PID="$STATE_DIR/caffeinate.pid"
+LOG="$STATE_DIR/guard.log"
+TS_ATTEMPTS="$STATE_DIR/ts-attempts"
+CONFIG="$HERE/config.json"
+STATE_HELPER="$HERE/bin/_state.py"
+SELF="$HERE/bin/预启动"
+
+GUARD_LABEL="com.ree.away-guard"
+GUARD_PLIST="/Library/LaunchDaemons/$GUARD_LABEL.plist"
+
+DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
+SESSIONS="$DSH_HOME_DIR/sessions"
+PORT="${DSH_POCKET_PORT:-3081}"
+
+PMSET=/usr/bin/pmset
+CAFFEINATE=/usr/bin/caffeinate
+
+BOLD=$'\033[1m'; DIM=$'\033[2m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; OFF=$'\033[0m'
+
+say() { printf '%s\n' "$*"; }
+title() { printf '\n%s%s%s\n' "$BOLD" "$*" "$OFF"; }
+dim() { printf '%s%s%s\n' "$DIM" "$*" "$OFF"; }
+ok() { printf '%s✓%s %s\n' "$GREEN" "$OFF" "$*"; }
+warn() { printf '%s!%s %s\n' "$YELLOW" "$OFF" "$*"; }
+bad() { printf '%s✗%s %s\n' "$RED" "$OFF" "$*"; }
+die() { printf '%s✗ %s%s\n' "$RED" "$*" "$OFF" >&2; exit 1; }
+
+log() {
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$*" >>"$LOG"
+}
+
+# ---------- 配置 ----------
+
+cfg_get() {
+  python3 - "$CONFIG" "$1" <<'PY' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    data = {}
+value = data.get(sys.argv[2])
+if isinstance(value, bool):
+    print("true" if value else "false")
+elif value is None:
+    print("")
+else:
+    print(value)
+PY
+}
+
+ts_bin() {
+  local candidate
+  candidate="$(cfg_get tailscaleBin)"
+  if [[ -n $candidate && -x $candidate ]]; then printf '%s' "$candidate"; return; fi
+  if [[ -x /usr/local/bin/tailscale ]]; then printf '%s' /usr/local/bin/tailscale; return; fi
+  if [[ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
+    printf '%s' "/Applications/Tailscale.app/Contents/MacOS/Tailscale"; return
+  fi
+  printf ''
+}
+
+# 需要 root 的动作统一走这里：
+#   在终端里跑（stdin 是 tty）→ sudo，密码在终端里问；
+#   从图形界面跑（没有 tty）→ osascript，弹系统原生密码框。
+# 只喂固定命令（pmset / tailscale up），不拼任意字符串；每个参数用 AppleScript 的
+# quoted form of 单独转义，路径里有空格或中文也不会出事。
+as_admin() {
+  local script="do shell script (" first=1 a
+  for a in "$@"; do
+    [[ $first -eq 1 ]] || script+=' & " " & '
+    script+="quoted form of \"$(printf '%s' "$a" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+    first=0
+  done
+  script+=") with administrator privileges"
+  osascript -e "$script"
+}
+
+run_privileged() {
+  if [[ -t 0 ]]; then
+    sudo "$@"
+  else
+    as_admin "$@"
+  fi
+}
+
+# ---------- 小工具 ----------
+
+# 把 30m / 4h / 1d / 900 转成秒；空串返回配置里的默认值
+to_seconds() {
+  local raw="${1:-}"
+  if [[ -z $raw ]]; then
+    local fallback
+    fallback="$(cfg_get ttlSeconds)"
+    printf '%s' "${fallback:-14400}"
+    return 0
+  fi
+  if [[ $raw =~ ^([0-9]+)$ ]]; then printf '%s' "$((10#${BASH_REMATCH[1]}))"; return 0; fi
+  if [[ $raw =~ ^([0-9]+)([smhd])$ ]]; then
+    local n=$((10#${BASH_REMATCH[1]})) u=${BASH_REMATCH[2]}
+    case $u in
+      s) printf '%s' $((n)) ;;
+      m) printf '%s' $((n * 60)) ;;
+      h) printf '%s' $((n * 3600)) ;;
+      d) printf '%s' $((n * 86400)) ;;
+    esac
+    return 0
+  fi
+  return 1
+}
+
+fmt_left() {
+  local secs=$1
+  if (( secs <= 0 )); then printf '已过期'; return; fi
+  # 不足 1 分钟要显示秒。原来直接取分钟数，59 秒会被显示成「0 分」——
+  # 上膛快到期时看到「还剩 0 分」会以为已经过期了。
+  if (( secs < 60 )); then printf '%d 秒' "$secs"; return; fi
+  local h=$((secs / 3600)) m=$(((secs % 3600) / 60))
+  if (( h > 0 && m > 0 )); then printf '%d 小时 %d 分' "$h" "$m"
+  elif (( h > 0 )); then printf '%d 小时' "$h"
+  else printf '%d 分' "$m"; fi
+}
+
+fmt_epoch() { [[ ${1:-0} -gt 0 ]] && date -r "$1" '+%m-%d %H:%M' || printf '—'; }
+
+state_get() { python3 "$STATE_HELPER" get "$ARMED" "$1" 2>/dev/null; }
+state_show() { python3 "$STATE_HELPER" show "$ARMED" 2>/dev/null; }
+
+sleep_disabled() {
+  "$PMSET" -g 2>/dev/null | awk '/SleepDisabled/{print $2; exit}'
+}
+
+# 取出我们自己起的 caffeinate 的 pid，并确认它确实还是一次 caffeinate。
+# 刻意不用 ps：某些受限环境（沙箱、launchd 的极简环境）里 ps 会被拦，
+# 改用 kill -0 判活 + lsof 认身份，两条都只依赖总能用的系统命令。
+caffeinate_pid() {
+  [[ -f $CAFFE_PID ]] || return 1
+  local pid; pid="$(cat "$CAFFE_PID" 2>/dev/null)"
+  [[ -n $pid ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local txt; txt="$(lsof -p "$pid" 2>/dev/null | awk '$4=="txt"{print $9}')"
+  [[ $txt == *"$CAFFEINATE"* ]] || return 1
+  printf '%s' "$pid"
+}
+
+caffeinate_running() { caffeinate_pid >/dev/null; }
+
+kill_caffeinate() {
+  local pid
+  if pid="$(caffeinate_pid)"; then
+    kill "$pid" 2>/dev/null && log "  已停 caffeinate (pid $pid)"
+  fi
+  rm -f "$CAFFE_PID"
+}
+
+guard_installed() { [[ -f $GUARD_PLIST ]]; }
+
+default_iface() { route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}'; }
+
+# 一次 tailscale 调用就把要的字段全攒成一行：online|backend|peers|relay|peerbytes
+# 分开调会把 tailscale 反复拉起；图形界面每 2 秒刷新一次，那样顶不住。
+ts_snapshot() {
+  local bin; bin="$(ts_bin)"
+  [[ -n $bin ]] || return 1
+  "$bin" status --json 2>/dev/null | python3 -c "
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+peers = data.get('Peer') or {}
+relays = sorted({p['Relay'] for p in peers.values() if p.get('Relay')})
+total = sum(int(p.get('RxBytes') or 0) + int(p.get('TxBytes') or 0) for p in peers.values())
+online = 'true' if (data.get('Self') or {}).get('Online') else 'false'
+print('|'.join([online, data.get('BackendState') or '', str(len(peers)),
+                ','.join(relays), str(total)]))
+"
+}
+
+# 让 Tailscale 真的在线。返回 0 = 在线，1 = 救不回来。
+#
+# 为什么不能只写一句 `tailscale up`：用户说的"关掉"其实有三种，救法不一样：
+#   1. 只是掉线（后台进程还在）      → tailscale up 就能救
+#   2. App 整个退出了（进程都没了）  → 先得把 App 拉起来，否则 up 无从下手
+#   3. 要重新登录（NeedsLogin）      → up 只会给一个登录地址，脚本替不了这一步
+# 原来的实现只做了第 1 种：第 2 种情况下 up 会失败，脚本小声一句"跳过"就继续上膛了，
+# 结果窗口开了、手机却连不进来 —— 等于白出门一趟。
+ensure_tailscale_up() {
+  local bin; bin="$(ts_bin)"
+  if [[ -z $bin ]]; then
+    warn "没找到 tailscale 命令，隧道无从拉起"
+    return 1
+  fi
+
+  if [[ "$(ts_json_field online)" == "true" ]]; then
+    ok "Tailscale 已在线"
+    return 0
+  fi
+
+  local backend; backend="$(ts_json_field backend)"
+  case "$backend" in
+    Stopped|NoState|"")
+      local app="${TAILSCALE_APP:-/Applications/Tailscale.app}"
+      if [[ -d $app ]]; then
+        say "Tailscale 没在跑（backend=${backend:-无输出}），先把 App 拉起来…"
+        # -g 不抢焦点：上膛时你可能正在别的窗口干活
+        open -g -a "$app" >/dev/null 2>&1 || open -a "$app" >/dev/null 2>&1 || true
+        local i
+        for i in $(seq 1 20); do
+          sleep 0.5
+          backend="$(ts_json_field backend)"
+          [[ -n $backend && $backend != Stopped && $backend != NoState ]] && break
+        done
+        log "  拉起 App 之后 backend=${backend:-仍无输出}"
+      else
+        warn "没装 Tailscale.app（$app 不存在），没法自动拉起"
+      fi
+      ;;
+  esac
+
+  if [[ "$(ts_json_field online)" != "true" ]]; then
+    say "还没在线，试一次 --accept-dns=false（不让它接管系统 DNS）："
+    run_privileged "$bin" up --accept-dns=false 2>&1 | tail -3 || true
+  fi
+
+  # 给 up 一点时间上线（实测 2~5 秒），最多等 15 秒
+  local i
+  for i in $(seq 1 30); do
+    if [[ "$(ts_json_field online)" == "true" ]]; then
+      ok "Tailscale 已上线"
+      return 0
+    fi
+    sleep 0.5
+  done
+
+  backend="$(ts_json_field backend)"
+  if [[ $backend == NeedsLogin ]]; then
+    warn "Tailscale 要重新登录 —— 打开 Tailscale 点一下登录（这一步脚本替不了）"
+  else
+    warn "Tailscale 拉不起来（backend=${backend:-无输出}）"
+  fi
+  return 1
+}
+
+ts_json_field() {
+  local snap
+  snap="$(ts_snapshot)" || return 1
+  [[ -n $snap ]] || return 1
+  case "$1" in
+    online)    printf '%s' "$(printf '%s' "$snap" | cut -d'|' -f1)" ;;
+    backend)   printf '%s' "$(printf '%s' "$snap" | cut -d'|' -f2)" ;;
+    peers)     printf '%s' "$(printf '%s' "$snap" | cut -d'|' -f3)" ;;
+    relay)     printf '%s' "$(printf '%s' "$snap" | cut -d'|' -f4)" ;;
+    peerbytes) printf '%s' "$(printf '%s' "$snap" | cut -d'|' -f5)" ;;
+    *) return 1 ;;
+  esac
+}
+
+ts_ip() {
+  local bin; bin="$(ts_bin)"
+  [[ -n $bin ]] || return 1
+  "$bin" ip -4 2>/dev/null | head -1
+}
+
+# 哪块网卡上挂着 100.x 的地址 —— 那才是 Tailscale 的网卡。
+# 只看「100.x 的路由落在某个 utun 上」是不够的：全隧道 VPN 也会把 100.x 吞进自己的 utun，
+# 所以必须比对探针落点与 Tailscale 真实网卡，否则会误报成绿。
+ts_iface() {
+  ifconfig 2>/dev/null | awk '
+    /^[a-z0-9]+:/ { iface = $1; sub(":$", "", iface) }
+    $1 == "inet" && $2 ~ /^100\./ { print iface; exit }
+  '
+}
+
+# 探针要问「本机自己的 100.x 地址」走哪块网卡。
+# 踩过的坑：Tailscale 在 macOS 上只给每个 peer 装 /32 路由，没有 100.64/10 整段，
+# 所以拿一个随便编的 100.x 地址去 route，永远落到默认路由 —— 会误报成「被别的隧道吞了」。
+ts_route_probe() {
+  local ip; ip="$(ts_ip)"
+  [[ -n $ip ]] || return 1
+  route -n get "$ip" 2>/dev/null | awk '/interface:/{print $2; exit}'
+}
+
+battery_percent() { "$PMSET" -g batt 2>/dev/null | grep -Eo '[0-9]+%' | head -1 | tr -d '%'; }
+# 别写成 `pmset | head -1 | grep -q`：head 读完第一行就关管道，
+# pmset 吃 SIGPIPE，开了 pipefail 之后整条管道判失败 → 插着电也会说没插电。
+on_ac_power() {
+  local out; out="$("$PMSET" -g batt 2>/dev/null)"
+  [[ $out == *"AC Power"* ]] && echo 1 || echo 0
+}
+
+# 会话锁没锁上。ioreg 里那个键在「已锁」时是 Yes；拿不到就当未锁。
+# 同样不敢用 `ioreg | grep -q`：ioreg 输出很长，grep -q 一匹配就退出，
+# ioreg 被 SIGPIPE 打断（exit 141），pipefail 下会被判成"没锁"。
+display_is_locked() {
+  local out; out="$(ioreg -n Root -d1 2>/dev/null)"
+  [[ $out == *'CGSSessionScreenIsLocked"=Yes'* ]]
+}
+
+# 谁在按住屏幕不放。两类都会拦着熄屏：
+#   NoDisplaySleepAssertion      —— 具体某个 App（微信、播放器常见）
+#   InternalPreventDisplaySleep  —— 系统自己合盖后的熄屏宽限，约 18 分钟
+display_blockers() {
+  "$PMSET" -g assertions 2>/dev/null \
+    | grep -E 'NoDisplaySleepAssertion|InternalPreventDisplaySleep' \
+    | sed -n 's/.*pid [0-9]*(\([^)]*\)).*/\1/p' \
+    | sort -u | paste -sd ',' - | sed 's/,/, /g'
+}
+
+# 谁在阻止整机睡眠。注意这跟 display_blockers 不是一回事：
+#   display_blockers = 不让屏幕熄（还能锁屏、还能干活）
+#   sleep_blockers   = 不让整机睡，机器会一直醒着耗电
+# 真栽过一次：coreaudiod 因为"扬声器还在放音"持有了好几个小时，
+# 守护准点收工了，但机器整夜没睡，电量从接近满格一路掉到底。
+#
+# 但"有人持有断言"不等于"出事了"。三种情况必须分开，否则天天误报：
+#   1. powerd「Prevent sleep while display is on」—— 屏幕亮着它就会持有，
+#      熄屏即放。这是系统的正常行为，不是威胁。
+#   2. 刚按住几秒到几分钟的短断言（Handoff、正在打字）—— 一会儿自己就放。
+#   3. 真按住很久的（放音、下载、投屏）—— 这才是会让机器耗一夜的那种。
+# 所以下面按"已按住多久"来判：默认 300 秒以上的才算 alarm。
+# 而 powerd 那条无论多久都不算 —— 它是在描述屏幕状态，不是在拦睡觉。
+sleep_assertions_raw() {
+  "$PMSET" -g assertions 2>/dev/null | awk '
+    # 只认 "pid 123(name): [...] 00:12:34 AssertionName named: \"...\"" 这种行
+    /^[[:space:]]*pid / {
+      line = $0
+      if (line !~ /PreventUserIdleSystemSleep|PreventSystemSleep/) next
+      if (!match(line, /\([^)]*\)/)) next
+      proc = substr(line, RSTART + 1, RLENGTH - 2)
+      dur = 0
+      if (match(line, /[0-9]+:[0-9][0-9]:[0-9][0-9]/)) {
+        n = split(substr(line, RSTART, RLENGTH), p, ":")
+        dur = p[1] * 3600 + p[2] * 60 + p[3]
+      }
+      name = ""
+      if (match(line, /named: "[^"]*"/)) name = substr(line, RSTART + 8, RLENGTH - 9)
+      print proc "\t" dur "\t" name
+    }'
+}
+
+# $1 = 多少秒以上才算"真按住"（默认 300）；$2 = real（报警用）| soft（解释用）
+_sb_pick() {
+  sleep_assertions_raw | awk -F'\t' -v min="${1:-300}" -v want="${2:-real}" '
+    function fmt(s) {
+      if (s >= 3600) return int(s / 3600) " 小时 " int((s % 3600) / 60) " 分"
+      if (s >= 60)   return int(s / 60) " 分"
+      return s " 秒"
+    }
+    function add(tag) { list = (list == "" ? tag : list "、" tag) }
+    $1 == "caffeinate" { next }                     # 自己的双保险，不算
+    {
+      benign = ($1 == "powerd" && $3 ~ /display is on/)
+      long = (($2 + 0) >= min)
+      if (want == "real") {
+        if (!benign && long) add($1 "（已按住 " fmt($2 + 0) "）")
+      } else {
+        if (benign) add("powerd（屏幕亮着）")
+        else if (!long) add(($2 + 0) >= 30 ? $1 "（" fmt($2 + 0) "）" : $1)
+      }
+    }
+    END { print list }
+  '
+}
+
+# 真正会让机器不睡的：默认只算按住满 5 分钟的，powerd 的屏幕断言永远不算。
+sleep_blockers() { _sb_pick "${1:-300}" real; }
+
+# 只是"现在没睡"的解释项：powerd 因屏幕亮着、以及刚按住一小会儿的。
+sleep_blockers_soft() { _sb_pick "${1:-300}" soft; }
+
+# 合盖了没。ioreg 的 AppleClamshellState 是唯一可靠的盖子传感器。
+lid_closed() {
+  local out; out="$(ioreg -r -k AppleClamshellState -d 4 2>/dev/null)"
+  [[ $out == *'"AppleClamshellState" = Yes'* ]]
+}
+
+# 立刻把会话锁上。为什么需要单独这一步：
+#   平时合盖会睡，而 macOS 是"睡下去的时候顺带锁屏"的。上膛期间
+#   `pmset disablesleep 1` 把"合盖就睡"整条掐掉了，于是 —— 盖子合上、
+#   屏幕物理熄灭，但会话仍然是开着的：掀开盖子直接就是桌面。
+#   所以上膛期间必须自己去锁。三层手段，从"真锁"到"至少挡住人"：
+#     1. login.framework 的 SACLockScreenImmediate —— 设的就是锁屏标志（私有 API，最准）
+#     2. pmset displaysleepnow —— 显示器还醒着时会连带触发锁屏
+#     3. 起屏保 —— 兜底，至少不是桌面
+lock_screen() {
+  if display_is_locked; then return 0; fi
+  # 自测用：把这一步换成打印，真机器上不会被调用
+  if [[ "${AWAY_LOCK_MODE:-}" == "fake" ]]; then
+    log "  [fake] 锁屏"
+    return 0
+  fi
+
+  if python3 - <<'PY' >/dev/null 2>&1
+import ctypes
+lib = ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/Versions/A/login")
+raise SystemExit(0 if lib.SACLockScreenImmediate() == 0 else 1)
+PY
+  then
+    sleep 0.4
+    if display_is_locked; then log "  已锁屏（SACLockScreenImmediate）"; return 0; fi
+  fi
+
+  "$PMSET" displaysleepnow 2>/dev/null
+  local i
+  for i in 1 2 3 4 5 6; do
+    if display_is_locked; then log "  已锁屏（displaysleepnow 连带触发）"; return 0; fi
+    sleep 0.5
+  done
+
+  open -a /System/Library/CoreServices/ScreenSaverEngine.app >/dev/null 2>&1 || true
+  warn "没能确认锁上 —— 去「系统设置 → 锁定屏幕」确认「需要密码」是「立即」"
+  return 1
+}
+
+# 合盖看守的 pid 文件
+LID_WATCH_PID="$STATE_DIR/lid-watch.pid"
+
+stop_lidwatch() {
+  local pid=""
+  [[ -f $LID_WATCH_PID ]] && pid="$(cat "$LID_WATCH_PID" 2>/dev/null)"
+  if [[ -n ${pid:-} ]] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null
+    log "  已停合盖看守（pid $pid）"
+  fi
+  rm -f "$LID_WATCH_PID"
+}
+
+lidwatch_running() {
+  local pid=""
+  [[ -f $LID_WATCH_PID ]] && pid="$(cat "$LID_WATCH_PID" 2>/dev/null)"
+  [[ -n ${pid:-} ]] && kill -0 "$pid" 2>/dev/null
+}
+
+# 上膛期间盯着盖子：合上就立刻锁屏。只在上膛期间存在，收工自己退出。
+cmd_lidwatch() {
+  [[ -f $ARMED ]] || { log "没上膛，看守不启动"; exit 0; }
+  printf '%s' "$$" >"$LID_WATCH_PID"
+  chmod 644 "$LID_WATCH_PID" 2>/dev/null || true
+  log "[$(date '+%F %T')] 合盖看守启动（每 2 秒看一眼盖子，uid=$(id -u)）"
+  local was_closed=0
+  while [[ -f $ARMED ]]; do
+    if lid_closed; then
+      if (( was_closed == 0 )); then
+        was_closed=1
+        log "[$(date '+%F %T')] 检测到合盖 → 立刻锁屏"
+        lock_screen
+      fi
+    elif (( was_closed == 1 )); then
+      # 掀盖之后要重新上弦，否则第二次合盖就不会再锁了
+      was_closed=0
+      log "[$(date '+%F %T')] 检测到掀盖"
+    fi
+    sleep 2
+  done
+  log "[$(date '+%F %T')] 合盖看守退出（已不在上膛状态）"
+  rm -f "$LID_WATCH_PID"
+}
+
+# 上膛之后强制熄屏并确认锁上。普通合盖之所以屏幕还亮，就是上面那些断言压着。
+force_display_off() {
+  [[ "$(cfg_get forceDisplayOff)" == "false" ]] && return 0
+  local blockers; blockers="$(display_blockers)"
+  "$PMSET" displaysleepnow 2>/dev/null
+  # 熄屏和上锁不是同一瞬间完成：熄屏后系统才走锁屏流程。
+  # 固定 sleep 2 去赌会误判成"没锁"（实测踩过），改成轮询等它。
+  local locked=0 i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    if display_is_locked; then locked=1; break; fi
+    sleep 0.5
+  done
+  if (( locked )); then ok "屏幕已熄并锁上"
+  else warn "屏幕熄了但没锁 —— 把「系统设置 → 锁定屏幕 → 需要密码」设成立即"; fi
+  [[ -n $blockers ]] && dim "  当时 ${blockers} 在按住屏幕，已强制熄屏一次"
+  return 0
+}
+
+port_listening() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
+
+# 谁在听这个端口。dsh-pocket 跑在 DSH Desktop 主进程里，所以「3081 有人听」
+# 本身就已经等于「DSH 活着」——比去翻进程列表更直接，也不受 ps 被拦的影响。
+port_owner() {
+  local name
+  name="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR==2{print $1}')"
+  # lsof 会把进程名里的空格写成 \x20（例如 DSH\x20Desktop）
+  printf '%s' "${name//\\x20/ }"
+}
+
+newest_session_epoch() {
+  [[ -d $SESSIONS ]] || { printf '0'; return; }
+  local newest
+  newest="$(find "$SESSIONS" -name 'session.jsonl.zstd' -type f -print0 2>/dev/null \
+            | xargs -0 stat -f '%m' 2>/dev/null | sort -n | tail -1)"
+  printf '%s' "${newest:-0}"
+}
+
+# ---------- 上膛 / 收工 ----------
+
+cmd_on() {
+  local ttl
+  ttl="$(to_seconds "${1:-}")" || die "时长格式不对：只认 30m / 4h / 1d / 3600 这种"
+  (( ttl >= 60 )) || die "窗口至少 1 分钟"
+  if (( ttl > 86400 )); then warn "窗口超过 24 小时，这台机器会一直醒着——确认你真的是这个意思"; fi
+
+  mkdir -p "$STATE_DIR"
+
+  # 1) 关闭系统睡眠（含合盖）。这一步必须 root。
+  if [[ "$(sleep_disabled)" == "1" ]]; then
+    ok "系统睡眠已经是关闭状态（SleepDisabled=1）"
+  else
+    say "需要一次管理员密码来关掉系统睡眠（含合盖）："
+    # 终端里先用 sudo -v 把凭据热一下，后面几条就不再问；图形界面走原生弹框，不需要预热
+    if [[ -t 0 ]] && ! sudo -v; then die "没拿到管理员权限，上膛失败"; fi
+    run_privileged "$PMSET" -a disablesleep 1 || die "pmset disablesleep 1 失败"
+    ok "系统睡眠已关闭（SleepDisabled=1）"
+  fi
+  touch "$SLEEP_MARK"
+
+  # 2) caffeinate 双保险（-i 防闲置睡眠，-s 防 AC 下系统睡眠；不加 -d，允许显示器熄灭）
+  if caffeinate_running; then
+    ok "caffeinate 已在跑（pid $(caffeinate_pid)）"
+  else
+    nohup "$CAFFEINATE" -i -s >/dev/null 2>&1 &
+    printf '%s' "$!" >"$CAFFE_PID"
+    ok "caffeinate 已起（pid $!）"
+  fi
+
+  # 3) Tailscale：不只是"试一下"，而是确保它真的在线（关着就一起打开）
+  if ! ensure_tailscale_up; then
+    warn "这趟上膛等于白上：机器醒着，但手机连不进来"
+    dim "  修好之后跑一次 ./bin/预启动 status 确认，或看 README 的排查顺序"
+  fi
+
+  # 4) 记账
+  python3 "$STATE_HELPER" init "$ARMED" "$ttl" "$(cfg_get renewOnUse)" || die "写状态失败"
+  local peerbytes; peerbytes="$(ts_json_field peerbytes)"
+  [[ -n $peerbytes ]] && python3 "$STATE_HELPER" set "$ARMED" peerBytes "$peerbytes"
+  log "[$(date '+%F %T')] 上膛：窗口 $((ttl / 60)) 分钟"
+
+  # 5) 收工由谁负责
+  if guard_installed; then
+    ok "守护已装：到点会自动销毁"
+  else
+    warn "守护没装 → 到点不会自动销毁！先双击「安装守护.command」"
+  fi
+
+  # 6) 先看一眼有没有别人按着机器：收工后它不会因为"我放手了"就睡
+  local wake_blockers; wake_blockers="$(sleep_blockers)"
+  if [[ -n $wake_blockers ]]; then
+    warn "注意：${wake_blockers} 长时按着机器不让它睡（多半在放音/投屏/下载）"
+    dim "  上膛期间机器会一直醒着耗电 —— 出门前先把它关掉"
+  fi
+
+  # 7) 熄屏并锁上：机器继续跑，但屏幕必须是灭的（不然白耗电、烧屏）
+  force_display_off
+
+  # 8) 合盖看守：上膛期间合盖不会睡，也就不会被系统顺带锁屏 —— 得自己盯
+  stop_lidwatch
+  nohup /bin/bash "$SELF" lidwatch >>"$LOG" 2>&1 &
+  printf '%s' "$!" >"$LID_WATCH_PID"
+  if lidwatch_running; then
+    ok "合盖看守已起（合上盖子会立刻锁屏）"
+  else
+    warn "合盖看守没起来 —— 合盖时不会自动锁屏"
+  fi
+
+  cmd_status
+}
+
+# 收工 = 模拟一次真正的合盖：熄屏 → 上锁 → 整机睡眠。
+#
+# 判别"到底睡没睡"这事踩过一次坑，记在这里：
+#   `pmset sleepnow` 只是**提出请求**，它不会等系统真的挂起就立刻返回
+#   （实测 10:55:36 发指令、10:55:43 才进入 Sleep，中间差 7 秒）。
+#   所以不能像最初那样"看 sleepnow 调用前后差了几秒"——那样永远是 0 秒，
+#   会把成功误报成失败。
+#
+# 现在的办法：发完指令后持续轮询，盯自己有没有被系统一起冻结。
+#   每一轮 sleep 0.5 秒；若中途被挂起，墙上时间会明显跑得比循环次数快。
+#   判据：2 * 已过秒数 - 已跑轮数 >= 6（即凭空多出 3 秒以上）。
+force_sleep_like_lid_close() {
+  local blockers; blockers="$(sleep_blockers)"
+
+  # 合盖的第一效果是熄屏 + 上锁（锁屏策略是「立即」时，熄屏即锁）
+  "$PMSET" displaysleepnow 2>/dev/null
+  local i locked=0
+  for i in 1 2 3 4 5 6; do
+    if display_is_locked; then locked=1; break; fi
+    sleep 0.5
+  done
+
+  # 提出整机睡眠请求
+  local start now elapsed froze=0
+  start="$(date +%s)"
+  "$PMSET" sleepnow 2>/dev/null
+
+  # 盯 12 秒：够 sleepnow 生效（实测约 7 秒），又不至于卡太久
+  for i in $(seq 1 24); do
+    sleep 0.5
+    now="$(date +%s)"
+    elapsed=$(( now - start ))
+    if (( 2 * elapsed - i >= 6 )); then froze=1; break; fi
+  done
+
+  if (( froze )); then
+    log "  已进入睡眠（本进程被一起冻结 ${elapsed} 秒，等同合盖）"
+    return 0
+  fi
+
+  # 没睡成：点名按住机器的进程
+  blockers="$(sleep_blockers 0)"
+  if [[ -n $blockers ]]; then
+    log "  ⚠ 没能睡下（12 秒内没挂起）；按住它的：${blockers}"
+    warn "整机没睡 —— ${blockers} 按着它，会继续耗电"
+  else
+    log "  ⚠ 没能睡下（12 秒内没挂起），但也没查到是谁阻止睡眠"
+    warn "整机没睡，而且查不到阻止者 —— 可能是别的用户在阻止睡眠（多用户登录时连 pmset 都不给睡）"
+  fi
+  [[ $locked -eq 1 ]] && dim "  屏幕已熄并上锁" || warn "  连屏幕也没锁上，请跑 ./bin/预启动 check"
+  return 1
+}
+
+destroy() {
+  local reason="$1" mode="${2:-release}"
+  log "[$(date '+%F %T')] 收工：$reason"
+  if [[ $EUID -eq 0 ]]; then
+    if [[ "$(sleep_disabled)" == "1" ]]; then
+      "$PMSET" -a disablesleep 0 2>/dev/null && log "  disablesleep → 0"
+    fi
+  else
+    # 非 root 走到这里说明是手动 off 却没装守护，提醒一句
+    if [[ "$(sleep_disabled)" == "1" ]]; then
+      warn "系统睡眠仍是关闭状态，需要再输一次密码才能恢复"
+      run_privileged "$PMSET" -a disablesleep 0 && log "  disablesleep → 0（手动）"
+    fi
+  fi
+  kill_caffeinate
+  rm -f "$ARMED" "$SLEEP_MARK" "$TS_ATTEMPTS"
+  stop_lidwatch
+
+  # 到期销毁要"和合盖一样"：主动睡下去，并自证真的睡了。
+  # 手动 off 只放手（人还在机器前，不该突然黑屏睡掉），要睡就加 --sleep。
+  if [[ $mode == like-lid ]]; then
+    force_sleep_like_lid_close
+  else
+    sleep 4
+    local blockers; blockers="$(sleep_blockers)"
+    if [[ -n $blockers ]]; then
+      log "  ⚠ 已把睡眠还回系统，但 ${blockers} 仍按着机器不让它睡"
+      warn "⚠ 收工了，但 ${blockers} 按着机器 → 它不会睡，会一直耗电"
+    else
+      log "  确认：没有其它程序阻止睡眠"
+    fi
+  fi
+}
+
+cmd_off() {
+  local also_sleep=0
+  [[ "${1:-}" == "--sleep" ]] && also_sleep=1
+  if [[ ! -f $ARMED ]] && [[ ! -f $SLEEP_MARK ]]; then
+    say "现在没上膛，什么都不用做。"
+    [[ $also_sleep -eq 1 ]] && force_sleep_like_lid_close
+    return 0
+  fi
+  if guard_installed && [[ $EUID -ne 0 ]]; then
+    rm -f "$ARMED"
+    ok "已标记解除。守护会在 60 秒内收工（不用密码）。"
+    # 想立刻睡下去，得自己来：还原 disablesleep 要 root，等守护跳完更稳。
+    if [[ $also_sleep -eq 1 ]]; then
+      warn "想立刻睡：等 60 秒让守护收工并按合盖方式睡下去，或用 sudo 跑 预启动 off --sleep"
+    fi
+    return 0
+  fi
+  if [[ $also_sleep -eq 1 ]]; then
+    destroy "手动 off（并立即睡眠）" like-lid
+  else
+    destroy "手动 off"
+  fi
+  ok "已销毁：睡眠恢复正常。"
+}
+
+cmd_renew() {
+  [[ -f $ARMED ]] || die "现在没上膛，先跑「预启动」"
+  local ttl now
+  ttl="$(state_get ttlSeconds)"; now="$(date +%s)"
+  python3 "$STATE_HELPER" extend "$ARMED" "$now" "${ttl:-14400}"
+  log "[$(date '+%F %T')] 手动续期 ${ttl}s"
+  ok "已顺延到 $(fmt_epoch $((now + ${ttl:-14400})))"
+}
+
+# ---------- 体检 ----------
+
+cmd_check() {
+  local problems=0
+  title "体检"
+
+  if port_listening; then
+    local owner; owner="$(port_owner)"
+    if [[ $owner == DSH* ]]; then ok "端口 ${PORT} 由 DSH 持有（${owner}）"
+    else warn "端口 ${PORT} 被 ${owner} 占着 —— 若不是 DSH，手机连上看到的就不是你要的界面"; fi
+  else
+    bad "端口 ${PORT} 没在监听（DSH Desktop 没开，或 dsh-pocket 没起来）"; problems=$((problems + 1))
+  fi
+
+  local sd; sd="$(sleep_disabled)"
+  if [[ $sd == "1" ]]; then ok "系统睡眠已关闭（合盖不睡）"; else warn "系统睡眠是开的（SleepDisabled=0）→ 合盖就会睡"; fi
+  if caffeinate_running; then ok "caffeinate 在跑（pid $(caffeinate_pid)）"; else warn "caffeinate 没在跑"; fi
+
+  local wb2; wb2="$(sleep_blockers)"
+  if [[ -n $wb2 ]]; then warn "整机睡眠被 ${wb2} 长时按住 —— 上膛期间机器会一直醒着、耗电"
+  else ok "没有程序长时阻止整机睡眠"; fi
+  local wb2s; wb2s="$(sleep_blockers_soft)"
+  [[ -n $wb2s ]] && dim "  暂时按住的那几个不用管：${wb2s}"
+
+  local blk; blk="$(display_blockers)"
+  if [[ -n $blk ]]; then warn "有人在按住屏幕不放：${blk}（上膛时会强制熄屏）"
+  else ok "没有程序在阻止熄屏"; fi
+
+  local bin; bin="$(ts_bin)"
+  if [[ -z $bin ]]; then
+    bad "没找到 tailscale 命令"; problems=$((problems + 1))
+  else
+    local online backend peers relay
+    online="$(ts_json_field online)"; backend="$(ts_json_field backend)"
+    peers="$(ts_json_field peers)"; relay="$(ts_json_field relay)"
+    if [[ $online == "true" ]]; then ok "Tailscale 在线（backend=${backend}，peer $peers 个）"
+    elif [[ -z $backend || $backend == Stopped || $backend == NoState ]]; then
+      bad "Tailscale 根本没在跑（App 退出了？）→ 在外面连不上（上膛时会自动拉起它）"; problems=$((problems + 1))
+    elif [[ $backend == NeedsLogin ]]; then
+      bad "Tailscale 要重新登录（backend=NeedsLogin）→ 外面连不上"; problems=$((problems + 1))
+    else
+      bad "Tailscale 不在线（backend=${backend}）→ 在外面连不上"; problems=$((problems + 1))
+    fi
+    [[ -n ${relay:-} ]] && warn "peer 走中继：${relay}（没有直连，会慢）"
+    local probe tsif; probe="$(ts_route_probe)"; tsif="$(ts_iface)"
+    if [[ -z $probe ]]; then warn "100.x 探针拿不到路由"
+    elif [[ -n $tsif && $probe == "$tsif" ]]; then ok "100.x 走 Tailscale 网卡（${probe}）"
+    elif [[ $online == "true" ]]; then
+      bad "100.x 走的是 ${probe}，不是 Tailscale 的 ${tsif:-网卡} → 被别的隧道吞了，手机连不上"
+      problems=$((problems + 1))
+    else
+      warn "100.x 走的是 ${probe}，不是 Tailscale 的 ${tsif:-网卡}（Tailscale 本来就不在线，先解决上线）"
+    fi
+    local ip; ip="$(ts_ip)"
+    [[ -n $ip ]] && say "  手机该连：${BOLD}http://$ip:$PORT/${OFF}"
+  fi
+
+  local iface; iface="$(default_iface)"
+  local tsif2; tsif2="$(ts_iface)"
+  if [[ $iface == utun* && $iface != "$tsif2" ]]; then
+    bad "默认路由走 ${iface}（全隧道 VPN 在跑）—— 实测它会让 Tailscale 连不上协调服务器、吞掉内网回程、并把 IPv6 弄坏"
+    problems=$((problems + 1))
+  else
+    say "  默认路由走 $iface"
+  fi
+
+  local pct ac; pct="$(battery_percent)"; ac="$(on_ac_power)"
+  if [[ $ac == "1" ]]; then ok "插着电（电量 ${pct}%）"
+  else
+    local floor; floor="$(cfg_get batteryFloorPercent)"; floor="${floor:-20}"
+    if [[ -n $pct ]] && (( pct < floor )); then bad "没插电且电量 ${pct}% 低于地板 ${floor}% → 守护会收工"; problems=$((problems + 1))
+    else warn "没插电（电量 ${pct}%）——合盖不睡会耗电，建议插上"; fi
+  fi
+
+  if guard_installed; then ok "守护已装（${GUARD_LABEL}）"; else warn "守护没装 → 到点不会自动销毁"; fi
+
+  title "结论"
+  if (( problems == 0 )); then ok "没有硬故障。"
+  else bad "$problems 项硬故障，照上面红字处理。"; fi
+  return 0
+}
+
+cmd_status() {
+  title "预启动状态"
+  # 状态文件是 root 写的、还是老版本留下的 0600？读不到就别说"没上膛"，那是骗人。
+  if [[ -f $ARMED && -z "$(state_get expiresAt)" ]]; then
+    warn "状态文件读不到（多半是守护以 root 写过导致权限不对）；守护下次写入会自动修好"
+    warn "急着收工：./bin/预启动 off（删标记不需要读它）"
+  fi
+  if [[ -f $ARMED && -z "$(state_get expiresAt)" ]]; then
+    : # 上面已经报过「读不到」，这里别再去猜"已过期"
+  elif [[ -f $ARMED ]]; then
+    local expires left
+    expires="$(state_get expiresAt)"; left=$(( ${expires:-0} - $(date +%s) ))
+    if (( left > 0 )); then
+      ok "上膛中，还剩 ${BOLD}$(fmt_left "$left")${OFF}（到 $(fmt_epoch "$expires")）"
+    else
+      warn "已过期，等守护收工（或跑「预启动 off」）"
+    fi
+    local last; last="$(state_get lastSeenAt)"
+    if [[ ${last:-0} -gt 0 ]]; then say "  最近使用：$(fmt_epoch "$last")"; else dim "  还没用过（窗口内一直没用 → 到点销毁）"; fi
+  else
+    dim "  没上膛（机器按正常规则睡眠）"
+  fi
+
+  local sd; sd="$(sleep_disabled)"
+  say "  系统睡眠：$([[ $sd == 1 ]] && echo '已关闭（合盖不睡）' || echo '正常')"
+  local wb wbs; wb="$(sleep_blockers)"; wbs="$(sleep_blockers_soft)"
+  if [[ -n $wb ]]; then
+    say "  会不会睡：${RED}不会${OFF} —— ${wb} 长时按着"
+  elif [[ -n $wbs ]]; then
+    say "  会不会睡：暂时不会 —— ${wbs}"
+    dim "  这几个是屏幕亮着/刚动过留下的临时断言，一会儿自己就放，不用管"
+  else
+    say "  会不会睡：会（没有程序在阻止）"
+  fi
+  caffeinate_running && say "  caffeinate：在跑" || say "  caffeinate：没跑"
+  lid_closed && say "  盖子：已合上" || say "  盖子：开着"
+  if [[ -f $ARMED ]]; then
+    lidwatch_running && say "  合盖看守：在跑（合盖立刻锁屏）" \
+      || say "  合盖看守：${RED}没在跑${OFF} → 合盖不会锁屏"
+  fi
+
+  local online; online="$(ts_json_field online)"
+  say "  Tailscale：$([[ $online == true ]] && echo '在线' || echo "${RED}不在线${OFF}")"
+  local ip; ip="$(ts_ip)"
+  [[ -n $ip ]] && say "  手机该连：${BOLD}http://$ip:$PORT/${OFF}"
+
+  local iface; iface="$(default_iface)"
+  [[ $iface == utun* ]] && say "  默认路由：${iface}（VPN 全隧道）"
+  say "  守护：$(guard_installed && echo '已装' || echo '未装（到点不会自动销毁）')"
+  # 显示的是「这次真的上膛用的窗口」，不是配置文件里的默认值
+  local ttl_show
+  if [[ -f $ARMED ]]; then ttl_show="$(state_get ttlSeconds)"; else ttl_show="$(cfg_get ttlSeconds)"; fi
+  ttl_show="${ttl_show:-14400}"
+  say "  窗口长度：$(( ttl_show / 60 )) 分钟$([[ -f $ARMED ]] || echo '（配置默认值）')"
+}
+
+# 机器可读的状态，给图形界面（预启动.app）用。
+# 界面不该去解析 status 的彩色中文输出——那种解析一改文案就碎。
+cmd_json() {
+  local armed=false expires=0 remaining=0 ttl_show=0 last=0 renew=false
+  if [[ -f $ARMED ]]; then
+    armed=true
+    expires="$(state_get expiresAt)"; expires="${expires:-0}"
+    ttl_show="$(state_get ttlSeconds)"; ttl_show="${ttl_show:-14400}"
+    last="$(state_get lastSeenAt)"; last="${last:-0}"
+    renew="$(state_get renewOnUse)"; renew="${renew:-false}"
+    remaining=$(( expires - $(date +%s) ))
+  else
+    ttl_show="$(cfg_get ttlSeconds)"; ttl_show="${ttl_show:-14400}"
+  fi
+
+  local snap="" online=false backend="" relay=""
+  snap="$(ts_snapshot)"
+  if [[ -n $snap ]]; then
+    online="$(printf '%s' "$snap" | cut -d'|' -f1)"
+    backend="$(printf '%s' "$snap" | cut -d'|' -f2)"
+    relay="$(printf '%s' "$snap" | cut -d'|' -f4)"
+  fi
+
+  local sd="false" caff="false" guard="false" ac="false"
+  [[ "$(sleep_disabled)" == "1" ]] && sd="true"
+  caffeinate_running && caff="true"
+  guard_installed && guard="true"
+  [[ "$(on_ac_power)" == "1" ]] && ac="true"
+
+  python3 - \
+    armed "$armed" expiresAt "$expires" remainingSeconds "$remaining" \
+    ttlSeconds "$ttl_show" lastSeenAt "$last" renewOnUse "$renew" \
+    sleepDisabled "$sd" caffeinateRunning "$caff" guardInstalled "$guard" \
+    tailscaleOnline "$online" tailscaleBackend "$backend" tailscaleRelay "$relay" \
+    batteryPercent "$(battery_percent)" onACPower "$ac" \
+    phoneURL "http://$(ts_ip):$PORT/" defaultIface "$(default_iface)" \
+    portListening "$(port_listening && echo true || echo false)" \
+    screenLocked "$(display_is_locked && echo true || echo false)" \
+    displayBlockers "$(display_blockers)" \
+    sleepBlockers "$(sleep_blockers)" \
+    sleepBlockersSoft "$(sleep_blockers_soft)" \
+    lidClosed "$(lid_closed && echo true || echo false)" \
+    lidWatchRunning "$(lidwatch_running && echo true || echo false)" \
+    offSleeps "$(cfg_get offSleeps)" \
+    <<'PY'
+import json, sys
+vals = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+
+
+def flag(key):
+    return vals.get(key) == "true"
+
+
+def num(key):
+    try:
+        return int(vals.get(key) or 0)
+    except ValueError:
+        return 0
+
+
+ip = vals.get("phoneURL") or ""
+if ip.startswith("http://:") or ip.startswith("http:///"):
+    ip = ""
+
+print(json.dumps({
+    "armed": flag("armed"),
+    "expiresAt": num("expiresAt"),
+    "remainingSeconds": num("remainingSeconds"),
+    "ttlSeconds": num("ttlSeconds"),
+    "lastSeenAt": num("lastSeenAt"),
+    "renewOnUse": flag("renewOnUse"),
+    "sleepDisabled": flag("sleepDisabled"),
+    "caffeinateRunning": flag("caffeinateRunning"),
+    "guardInstalled": flag("guardInstalled"),
+    "tailscaleOnline": flag("tailscaleOnline"),
+    "tailscaleBackend": vals.get("tailscaleBackend", ""),
+    "tailscaleRelay": vals.get("tailscaleRelay", ""),
+    "batteryPercent": num("batteryPercent"),
+    "onACPower": flag("onACPower"),
+    "phoneURL": ip,
+    "defaultIface": vals.get("defaultIface", ""),
+    "portListening": flag("portListening"),
+    "screenLocked": flag("screenLocked"),
+    "displayBlockers": vals.get("displayBlockers", ""),
+    "sleepBlockers": vals.get("sleepBlockers", ""),
+    "sleepBlockersSoft": vals.get("sleepBlockersSoft", ""),
+    "lidClosed": flag("lidClosed"),
+    "lidWatchRunning": flag("lidWatchRunning"),
+    "offSleeps": flag("offSleeps"),
+}, ensure_ascii=False, indent=2))
+PY
+}
+
+# ---------- root 守护 ----------
+
+ts_selfheal() {
+  local bin; bin="$(ts_bin)"
+  [[ -n $bin ]] || return 0
+  [[ "$(ts_json_field online)" == "true" ]] && return 0
+
+  local now attempts=0 last=0
+  now="$(date +%s)"
+  if [[ -f $TS_ATTEMPTS ]]; then
+    { read -r attempts last <"$TS_ATTEMPTS"; } 2>/dev/null || true
+    attempts="${attempts:-0}"; last="${last:-0}"
+  fi
+  (( attempts >= 5 )) && return 0          # 试 5 次就停手，别无限重启
+  (( now - last < 300 )) && return 0       # 两次之间至少隔 5 分钟
+
+  log "[$(date '+%F %T')] Tailscale 不在线，重试 up --accept-dns=false（第 $((attempts + 1)) 次）"
+  "$bin" up --accept-dns=false >/dev/null 2>&1
+  printf '%s %s\n' "$((attempts + 1))" "$now" >"$TS_ATTEMPTS"
+}
+
+detect_activity() {
+  # 返回 0 表示「检测到动静」。信号源由 config.json 的 activitySources 决定。
+  #
+  # 两个坑都踩过：
+  #  1. 基线（peerBytes）必须每跳都刷新。原来只在判定成功时才更新，
+  #     于是"累计量"一直比基线大，每 60 秒都判成用过 → 窗口被无限续期、永不销毁。
+  #  2. 光比"有没有涨"不够。Tailscale 自己每分钟都在和手机换心跳包（几十字节），
+  #     那不叫"你用过我"。必须设一个最小增量，只认真正的使用。
+  local sources last seen=1
+  sources="$(cfg_get activitySources)"
+  last="${1:-0}"
+
+  if [[ $sources == *tailscale* ]]; then
+    local bytes baseline need delta
+    bytes="$(ts_json_field peerbytes)"; bytes="${bytes:-0}"
+    baseline="${2:-0}"; baseline="${baseline:-0}"
+    need="$(cfg_get activityMinBytes)"; need="${need:-32768}"
+    delta=$(( bytes - baseline ))
+    # 先刷新基线，再判断，顺序不能反
+    [[ -n $bytes ]] && python3 "$STATE_HELPER" set "$ARMED" peerBytes "$bytes" 2>/dev/null
+    if (( delta >= need )); then
+      log "[$(date '+%F %T')]   流量增量 ${delta} 字节（阈值 ${need}）"
+      return 0
+    fi
+  fi
+
+  if [[ $sources == *sessions* ]]; then
+    local newest; newest="$(newest_session_epoch)"
+    if (( ${newest:-0} > last )); then seen=0; fi
+  fi
+  return $seen
+}
+
+cmd_guard() {
+  if [[ $EUID -ne 0 ]]; then
+    printf 'guard 必须由 root 跑（安装守护后由 launchd 调用）\n' >&2
+    exit 1
+  fi
+  mkdir -p "$STATE_DIR"
+
+  if [[ ! -f $ARMED ]]; then
+    [[ -f $SLEEP_MARK ]] && destroy "标记已删除（手动 off）"
+    exit 0
+  fi
+
+  local now ttl expires last renew floor pct ac
+  now="$(date +%s)"
+  ttl="$(state_get ttlSeconds)"; ttl="${ttl:-14400}"
+  expires="$(state_get expiresAt)"; expires="${expires:-0}"
+  last="$(state_get lastSeenAt)"; last="${last:-0}"
+  renew="$(state_get renewOnUse)"
+
+  # 1) 电量地板
+  floor="$(cfg_get batteryFloorPercent)"; floor="${floor:-20}"
+  pct="$(battery_percent)"; ac="$(on_ac_power)"
+  if [[ $ac == "0" && -n $pct ]] && (( pct < floor )); then
+    destroy "没插电且电量 ${pct}% < 地板 ${floor}%" like-lid
+    exit 0
+  fi
+
+  # 2) 有没有动静 → 顺延
+  local baseline
+  baseline="$(state_get peerBytes)"; baseline="${baseline:-0}"
+  if detect_activity "$last" "$baseline"; then
+    if [[ $renew == "true" ]]; then
+      python3 "$STATE_HELPER" extend "$ARMED" "$now" "$ttl"
+      log "[$(date '+%F %T')] 检测到使用，顺延到 $(fmt_epoch $((now + ttl)))"
+      expires=$((now + ttl)); last=$now
+    else
+      # 硬上限模式：只记下"用过"，绝不改到期时间。
+      # 这里原来调的是 extend —— 那会把到期时间顶掉，硬上限就名存实亡了。
+      if [[ ${last:-0} -eq 0 ]]; then
+        python3 "$STATE_HELPER" touch "$ARMED" "$now"
+        log "[$(date '+%F %T')] 首次检测到使用（硬上限，到期时间不变）"
+        last=$now
+      fi
+    fi
+  fi
+
+  # 3) 到期？
+  if (( now >= expires )); then
+    if [[ ${last:-0} -gt 0 ]]; then
+      destroy "停用已满 $(fmt_left "$ttl")" like-lid
+    else
+      destroy "窗口 $(fmt_left "$ttl") 到了，期间一直没用过" like-lid
+    fi
+    exit 0
+  fi
+
+  # 4) 合盖看守：掉了要补起来。
+  #    今天踩过：看守只在 cmd_on 里起过一次，某个老会话没起就再也没人管，
+  #    于是"合盖不锁屏"一直持续而没人知道。守护是唯一 24 小时盯着的东西，
+  #    让它负责把看守补回来 —— 起不来也要如实记账，别装作没事。
+  if lidwatch_running; then
+    :
+  else
+    log "[$(date '+%F %T')] ⚠ 合盖看守不在跑（合盖不会锁屏），重新拉起"
+    nohup /bin/bash "$SELF" lidwatch >>"$LOG" 2>&1 &
+    sleep 1
+    if lidwatch_running; then
+      log "  已重新拉起合盖看守（pid $(cat "$LID_WATCH_PID" 2>/dev/null)）"
+    else
+      log "  拉不起来 —— 合盖时不会锁屏，需要人工看 .away/guard.log"
+    fi
+  fi
+
+  # 5) 隧道自愈
+  ts_selfheal
+}
+
+# ---------- 双击入口用的交互界面 ----------
+
+cmd_tui() {
+  while true; do
+    clear
+    cmd_status
+    printf '\n%sO%s 上膛   %sF%s 解除   %sR%s 续期   %sC%s 体检   %sQ%s 退出\n' \
+      "$BOLD" "$OFF" "$BOLD" "$OFF" "$BOLD" "$OFF" "$BOLD" "$OFF" "$BOLD" "$OFF"
+    printf '选择：'
+    local key
+    read -r -n 1 key || exit 0
+    case ${key,,} in
+      o)
+        printf '窗口时长（直接回车 = 默认，例 30m / 3h / 1d）：'
+        local t; read -r t
+        if [[ -n $t ]] && ! to_seconds "$t" >/dev/null; then
+          warn "时长格式不对，已取消（只认 30m / 3h / 1d / 3600）"
+        else
+          cmd_on "${t:-}"
+        fi
+        ;;
+      f) cmd_off ;;
+      r) cmd_renew ;;
+      c) cmd_check ;;
+      q) exit 0 ;;
+    esac
+    printf '\n按任意键继续…'
+    read -r -n 1 _ || true
+  done
+}
+
+# ---------- 入口 ----------
+
+case "${1:-tui}" in
+  on|up) shift; cmd_on "${1:-}" ;;
+  off|down) shift; cmd_off "${1:-}" ;;
+  renew|keep) cmd_renew ;;
+  screen|lock) force_display_off ;;
+  lidwatch) cmd_lidwatch ;;          # 内部用：上膛时由 on 拉起
+  ts|tunnel)
+    # 手动把隧道拉起来（上膛时也会自动跑这一趟）
+    if ensure_tailscale_up; then ok "隧道就绪"; else warn "隧道还没通"; exit 1; fi
+    ;;
+  sleep|nap)
+    local wb3; wb3="$(sleep_blockers 0)"
+    [[ -n $wb3 ]] && warn "${wb3} 在按着机器，强制睡眠可能被它顶回来"
+    "$PMSET" sleepnow && ok "已发出睡眠指令"
+    ;;
+  status|st) cmd_status ;;
+  check|doctor) cmd_check ;;
+  json) cmd_json ;;
+  guard) cmd_guard ;;
+  tui) cmd_tui ;;
+  -h|--help|help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+  *) die "不认识的子命令：$1（可用：on / off / renew / status / check / json / guard）" ;;
+esac

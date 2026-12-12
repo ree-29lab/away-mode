@@ -1,0 +1,3 @@
+#!/bin/bash
+# 别名：./away on 4h / ./away status / ./away off --sleep
+exec "$(cd "$(dirname "$0")" && pwd)/bin/预启动" "$@"

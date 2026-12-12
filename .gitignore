@@ -1,0 +1,11 @@
+# 打包与构建产物
+预启动.app/
+app/预启动.icns
+app/预启动.iconset/
+dist/
+
+# 运行期状态（上膛标记、看守 pid、守护日志）
+.away/
+
+# macOS
+.DS_Store

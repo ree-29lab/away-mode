@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.ree.away-guard —— 预启动的看门人。
+
+  职责只有一个：**收工**。每 60 秒检查一次，命中任一条就
+  把 pmset disablesleep 复位、停掉 caffeinate：
+
+    1. .away/armed.json 被删掉（= 手动 off）
+    2. 到期了（窗口内一直没用过，或用过之后停手满一个窗口）
+    3. 没插电且电量低于 config.json 的 batteryFloorPercent
+
+  它**绝不负责开工**：不装、不设、不拉起睡眠开关。
+  这样即使这个守护自己出 bug，最坏结果也只是"睡眠被恢复"，不会"睡眠被永久关掉"。
+
+  __PROJECT_DIR__ / __HOME__ 是占位符，由「安装守护.command」替换后写进
+  /Library/LaunchDaemons/。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ree.away-guard</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__PROJECT_DIR__/bin/预启动</string>
+    <string>guard</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StartInterval</key>
+  <integer>60</integer>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>__PROJECT_DIR__/.away/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__PROJECT_DIR__/.away/launchd.log</string>
+</dict>
+</plist>

@@ -1,0 +1,7 @@
+# dsh-away-widget —— DSH bundle patch
+#
+# 把「预启动」倒计时角标挂进 Web profile。和 dsh-whale-widget 一样的挂法：
+# 宿主启动时按 bundle 层栈叠加各插件的 patch，本文件声明本插件要插进去。
+- insert:
+    - id: dsh-away-widget
+      name: dsh-away-widget
